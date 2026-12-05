@@ -1,0 +1,197 @@
+name: Nightly aarch64
+
+# Builds the newest has207/xenia-edge release for Linux aarch64 using upstream's
+# own build.yml steps at that tag, and publishes it here under the same tag.
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (default: newest release)'
+        required: false
+      force:
+        description: Rebuild even if the release already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: nightly-aarch64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: has207/xenia-edge
+  ASSET_SUFFIX: linux_aarch64
+  KEEP_RELEASES: 14
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
+      build: ${{ steps.pick.outputs.build }}
+      latest: ${{ steps.pick.outputs.latest }}
+    steps:
+      - name: Pick upstream release
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          newest=$(gh release view -R "$UPSTREAM" --json tagName -q .tagName)
+          tag=${INPUT_TAG:-$newest}
+          # The tag is spliced into a sed expression in the build job.
+          if ! [[ "$tag" =~ ^[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::Unexpected tag '$tag'"
+            exit 1
+          fi
+          # A manual rebuild of an older tag must not become Latest.
+          if [ "$tag" = "$newest" ]; then latest=true; else latest=false; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          sha=$(gh api "repos/$UPSTREAM/commits/$tag" -q .sha)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != true ] && gh release view -R "$GITHUB_REPOSITORY" "$tag" > /dev/null 2>&1; then
+            echo "$tag already published"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $tag ($sha)"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # GitHub disables schedules after 60 days without commits; this resets it.
+      - name: Keep schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-aarch64.yml/enable" || true
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # Same LTS as upstream so the AppImage's glibc floor matches theirs.
+    runs-on: ubuntu-22.04-arm
+    env:
+      # linuxdeploy ships as AppImages; don't depend on FUSE on the runner.
+      APPIMAGE_EXTRACT_AND_RUN: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/checkout@v6
+        with:
+          path: .recipe
+
+      # Before extraction so patches can change build.yml; submodules aren't checked out yet.
+      - name: Apply patches
+        run: |
+          shopt -s nullglob
+          patches=(.recipe/patches/*.patch)
+          for p in "${patches[@]}"; do
+            echo "Applying $(basename "$p")"
+            git apply --index --verbose "$p"
+          done
+          : > "$RUNNER_TEMP/patches.txt"
+          [ ${#patches[@]} -eq 0 ] || printf '%s\n' "${patches[@]##*/}" > "$RUNNER_TEMP/patches.txt"
+          rm -rf .recipe
+
+      - name: Extract upstream build scripts
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          wf=.github/workflows/build.yml
+          mkdir -p "$RUNNER_TEMP/steps"
+          for step in "Setup" "Build" "Prepare artifacts"; do
+            out="$RUNNER_TEMP/steps/${step// /_}.sh"
+            yq -e ".jobs.build-linux.steps[] | select(.name == \"$step\") | .run" "$wf" > "$out" \
+              || { echo "::error::Upstream build-linux has no '$step' step"; exit 1; }
+            # Upstream's Linux job is x86_64-only; unknown expressions fail below.
+            sed -i \
+              -e 's/[$]{{ *matrix[.]arch *}}/aarch64/g' \
+              -e 's/[$]{{ *steps[.]cache-linuxdeploy[.]outputs[.]cache-hit *}}/false/g' \
+              -e 's/-x86_64\.AppImage/-aarch64.AppImage/g' \
+              "$out"
+            if grep -n '[$]{{' "$out"; then
+              echo "::error::Unresolved expression in upstream '$step' step"
+              exit 1
+            fi
+            if grep -niE 'x86_64|amd64' "$out"; then
+              echo "::error::x86-specific line in upstream '$step' step"
+              exit 1
+            fi
+          done
+          env_out="$RUNNER_TEMP/steps/Build.env"
+          yq -e -o=shell '.jobs.build-linux.steps[] | select(.name == "Build") | .env' "$wf" > "$env_out"
+          sed -i 's/[$]{{ *inputs[.]version *}}/'"$TAG"'/g' "$env_out"
+          if grep -n '[$]{{' "$env_out"; then
+            echo "::error::Unresolved expression in upstream Build env"
+            exit 1
+          fi
+          cat "$env_out"
+          head -n 400 "$RUNNER_TEMP"/steps/*.sh
+
+      - name: Download Slang
+        run: ./xenia-build.py slang
+
+      - name: Setup
+        run: bash -eo pipefail "$RUNNER_TEMP/steps/Setup.sh"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      - name: Build
+        run: |
+          set -a
+          . "$RUNNER_TEMP/steps/Build.env"
+          set +a
+          bash -eo pipefail "$RUNNER_TEMP/steps/Build.sh"
+
+      - name: Prepare artifacts
+        run: bash -eo pipefail "$RUNNER_TEMP/steps/Prepare_artifacts.sh"
+
+      - name: Check binary
+        run: |
+          app=artifacts/release/xenia_edge.AppImage
+          test -s "$app"
+          file -L build/bin/Linux/Release/xenia_edge | tee /dev/stderr | grep -q 'ARM aarch64'
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+          LATEST: ${{ needs.check.outputs.latest }}
+        run: |
+          asset="xenia_edge_${TAG}_${ASSET_SUFFIX}.AppImage"
+          mv artifacts/release/xenia_edge.AppImage "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          notes=$(printf 'Linux aarch64 build of [%s %s](https://github.com/%s/releases/tag/%s), commit %s.\n' \
+            "$UPSTREAM" "$TAG" "$UPSTREAM" "$TAG" "$SHA")
+          notes+=$'\n\nThe "Source code" archives below are this build recipe, not xenia-edge source.'
+          if [ -s "$RUNNER_TEMP/patches.txt" ]; then
+            notes+=$'\n\nPatches applied:\n'$(sed 's/^/- /' "$RUNNER_TEMP/patches.txt")
+          fi
+          gh release delete -R "$GITHUB_REPOSITORY" "$TAG" --cleanup-tag -y 2> /dev/null || true
+          # The tag points at this branch: upstream commits are not refs here.
+          gh release create -R "$GITHUB_REPOSITORY" "$TAG" "$asset" "$asset.sha256" \
+            --target "$GITHUB_SHA" --title "xenia_edge $TAG (aarch64)" --notes "$notes" --latest="$LATEST"
+
+      - name: Prune old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # createdAt is the tag commit's date, the same for every release here.
+          gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,publishedAt \
+            -q 'sort_by(.publishedAt) | reverse | .[].tagName' \
+            | tail -n +$((KEEP_RELEASES + 1)) \
+            | while read -r t; do gh release delete -R "$GITHUB_REPOSITORY" "$t" --cleanup-tag -y; done
