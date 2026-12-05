@@ -157,12 +157,18 @@ jobs:
           bash -eo pipefail "$RUNNER_TEMP/steps/Build.sh"
 
       - name: Prepare artifacts
-        run: bash -eo pipefail "$RUNNER_TEMP/steps/Prepare_artifacts.sh"
+        run: |
+          # BSD-3-Clause wants the notice in the binary distribution; upstream only ships it beside the AppImage.
+          install -Dm644 LICENSE artifacts/xenia_edge/usr/share/doc/xenia-edge/LICENSE
+          bash -eo pipefail "$RUNNER_TEMP/steps/Prepare_artifacts.sh"
 
       - name: Check binary
         run: |
           app=artifacts/release/xenia_edge.AppImage
           test -s "$app"
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$app" --appimage-extract usr/share/doc/xenia-edge/LICENSE > /dev/null)
+          cmp LICENSE "$RUNNER_TEMP/squashfs-root/usr/share/doc/xenia-edge/LICENSE"
+          test -s artifacts/release/LICENSE
           file -L build/bin/Linux/Release/xenia_edge | tee /dev/stderr | grep -q 'ARM aarch64'
 
       - name: Publish release
@@ -183,7 +189,7 @@ jobs:
           fi
           gh release delete -R "$GITHUB_REPOSITORY" "$TAG" --cleanup-tag -y 2> /dev/null || true
           # The tag points at this branch: upstream commits are not refs here.
-          gh release create -R "$GITHUB_REPOSITORY" "$TAG" "$asset" "$asset.sha256" \
+          gh release create -R "$GITHUB_REPOSITORY" "$TAG" "$asset" "$asset.sha256" artifacts/release/LICENSE \
             --target "$GITHUB_SHA" --title "xenia_edge $TAG (aarch64)" --notes "$notes" --latest="$LATEST"
 
       - name: Prune old releases
